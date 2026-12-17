@@ -1,1 +1,483 @@
-<h1>OK 測試成功</h1>
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>處方 QR 即時掃描</title>
+<style>
+  :root { --pc: #00897b; --bg: #0b1d1a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+    background: var(--bg); color: #fff;
+    display: flex; flex-direction: column;
+    height: 100vh; height: 100dvh;
+  }
+  #top { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 14px; padding-top: max(10px, env(safe-area-inset-top)); }
+  #title { font-weight: 700; font-size: 1.05rem; }
+  #conn { font-size: 0.8rem; opacity: 0.95; text-align: right; white-space: pre-line; }
+  #conn.ok { color: #80cbc4; }
+  #conn.bad { color: #ffcc80; }
+
+  #camWrap { position: relative; flex: 0 0 42vh; flex-basis: 42dvh; background: #000; overflow: hidden; }
+  #video { width: 100%; height: 100%; object-fit: cover; display: none; }
+  #h5qBox { width: 100%; height: 100%; display: none; }
+  #aim { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border: 3px solid rgba(255,255,255,0.92); border-radius: 12px; box-shadow: 0 0 0 9999px rgba(0,0,0,0.45); pointer-events: none; display: none; }
+  #flash { position: absolute; inset: 0; box-shadow: inset 0 0 0 0 #43a047; pointer-events: none; transition: box-shadow 0.15s; }
+  #flash.on { box-shadow: inset 0 0 0 12px #43a047; }
+  #startCover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: rgba(0,0,0,0.78); text-align: center; padding: 16px; z-index: 5; }
+  #startCover .hint { font-size: 0.9rem; opacity: 0.9; white-space: pre-line; max-width: 28em; }
+
+  #status { padding: 8px 14px; font-size: 0.95rem; min-height: 3.2em; white-space: pre-line; background: #102b27; }
+  #list { flex: 1 1 auto; overflow-y: auto; background: #fff; color: #263238; min-height: 80px; }
+  .empty { padding: 16px; color: #888; }
+  .grp { background: #e0f7fa; color: #00695c; font-weight: 700; padding: 8px 12px; border-bottom: 1px solid #b2ebf2; font-size: 0.95rem; }
+  .grp .warn { color: #e65100; font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #eee; }
+  .row .info { flex: 1; font-size: 0.95rem; word-break: break-all; }
+  .row button { border: none; background: #eee; border-radius: 6px; padding: 6px 12px; font-size: 1rem; }
+
+  #bar { display: flex; gap: 8px; padding: 10px 12px; padding-bottom: max(10px, env(safe-area-inset-bottom)); background: var(--bg); }
+  button { font-family: inherit; cursor: pointer; }
+  .btn { flex: 1; font-size: 1.05rem; font-weight: 700; padding: 14px 8px; border-radius: 10px; border: 1px solid #fff; background: transparent; color: #fff; }
+  .btn.primary { background: var(--pc); border-color: var(--pc); flex: 2; }
+  .btn:disabled { opacity: 0.4; }
+  #btnStart { font-size: 1.2rem; font-weight: 700; padding: 16px 26px; border-radius: 30px; border: 2px solid #fff; background: var(--pc); color: #fff; }
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.3/dist/iife/reader/index.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+
+<div id="top">
+  <div id="title">📹 處方 QR 即時掃描</div>
+  <div id="conn" class="bad">連線中…</div>
+</div>
+
+<div id="camWrap">
+  <video id="video" playsinline muted></video>
+  <div id="h5qBox"></div>
+  <div id="aim"></div>
+  <div id="flash"></div>
+  <div id="startCover">
+    <button id="btnStart">📹 開始掃描</button>
+    <div class="hint" id="coverHint">把處方上的 QR 放進白色方框內。\n一張處方有兩顆就連續掃兩顆，掃完按「送回並關閉」。</div>
+  </div>
+</div>
+
+<div id="status"></div>
+<div id="list"></div>
+
+<div id="bar">
+  <button id="btnSend" class="btn primary" disabled>送回並關閉</button>
+  <button id="btnCopy" class="btn" disabled>複製</button>
+  <button id="btnClear" class="btn" disabled>清除</button>
+</div>
+
+<script>
+  var ZXING_VER = '3.1.3';
+  var AIM_RATIO = 0.9;          // 瞄準框 = 鏡頭區短邊的 90%（與主頁面相同）
+  function $(id) { return document.getElementById(id); }
+
+  // ---------- 處方格式（與主頁面相同的規則） ----------
+  function isRxLike(t) {
+    if (/^https?:\/\//i.test(t)) return false;
+    return (t.match(/;/g) || []).length >= 4;
+  }
+  var RX_HEADER_FIELDS = 14;
+  function looksLikeDrug(f, i) {
+    if (i < 0 || i + 4 >= f.length) return false;
+    return /^[A-Z][A-Z0-9]{7,11}$/i.test(f[i].trim()) &&
+           /^[0-9.\/]+$/.test(f[i + 1].trim()) &&
+           /^[A-Z][A-Z0-9]*$/i.test(f[i + 2].trim()) &&
+           /^[A-Z]+$/i.test(f[i + 3].trim()) &&
+           /^[0-9.]+$/.test(f[i + 4].trim());
+  }
+  function drugCountHint(text) {
+    if (!/^\d{10};/.test(text)) return null;
+    var fields = text.replace(/;+$/, '').split(';');
+    var start = RX_HEADER_FIELDS;
+    if (!looksLikeDrug(fields, start)) {
+      var found = -1;
+      for (var i = 8; i < Math.min(fields.length - 4, 30); i++) {
+        if (looksLikeDrug(fields, i)) { found = i; break; }
+      }
+      if (found >= 0) start = found;
+      else if (fields.length > start + 4) return null;
+    }
+    var n = Math.max(0, fields.length - start);
+    return { drugs: Math.floor(n / 5), ok: (n % 5 === 0), n: n };
+  }
+  function partDrugText(t) {
+    if (/^\d{10};/.test(t)) {
+      var h = drugCountHint(t);
+      if (!h) return '共 ' + t.length + ' 字';
+      return (h.ok ? '' : '約 ') + Math.ceil(h.n / 5) + ' 種藥';
+    }
+    var area = t.replace(/;+$/, '');
+    var n = area ? area.split(';').length : 0;
+    return (n % 5 === 0 ? '' : '約 ') + Math.ceil(n / 5) + ' 種藥';
+  }
+
+  // ---------- 已掃到的 QR ----------
+  var items = [];          // [{text}]，依掃描順序
+  var lastSeen = {};       // 內容 -> 最近一次讀到的時間
+
+  // 依掃描順序分成一張一張處方（與主頁面相同：每個 10 碼標頭開新的一張）
+  function groupsOf() {
+    var groups = [], orphans = [];
+    items.forEach(function(it, i) {
+      if (/^\d{10};/.test(it.text)) {
+        groups.push({ headIdx: i, restIdx: orphans });
+        orphans = [];
+      } else if (groups.length) {
+        groups[groups.length - 1].restIdx.push(i);
+      } else {
+        orphans.push(i);
+      }
+    });
+    if (orphans.length) groups.push({ headIdx: -1, restIdx: orphans });
+    groups.forEach(function(g) {
+      var rest = g.restIdx.map(function(i) { return items[i].text; }).join('');
+      g.text = (g.headIdx >= 0 ? items[g.headIdx].text : '') + rest;
+      g.name = g.headIdx >= 0 ? (items[g.headIdx].text.split(';')[3] || '') : '';
+      g.hint = drugCountHint(g.text);
+    });
+    return groups;
+  }
+
+  function addText(raw) {
+    var t = (raw || '').replace(/^[\uFEFF\u200B]+/, '').trim();
+    if (!t) return;
+    var now = Date.now();
+    var recent = lastSeen[t] && (now - lastSeen[t] < 4000);   // 鏡頭會連續讀到同一顆
+    lastSeen[t] = now;
+    if (recent) return;
+    if (!isRxLike(t)) { setStatus('略過一顆不像處方的 QR'); return; }
+
+    if (/^\d{10};/.test(t)) {
+      for (var i = 0; i < items.length; i++) { if (items[i].text === t) return; }     // 標頭含姓名日期，不會重複
+    } else {
+      // 沒有標頭的後半顆：只和「目前這一張處方」比對（不同處方的後半顆可能剛好相同）
+      var lastHead = -1;
+      items.forEach(function(it, k) { if (/^\d{10};/.test(it.text)) lastHead = k; });
+      for (var j = lastHead + 1; j < items.length; j++) { if (items[j].text === t) return; }
+    }
+    items.push({ text: t });
+    feedback();
+    render();
+  }
+
+  function makeRow(i) {
+    var row = document.createElement('div');
+    row.className = 'row';
+    var info = document.createElement('div');
+    info.className = 'info';
+    var t = items[i].text;
+    var label = /^\d{10};/.test(t) ? '【有標頭】' : '【' + t.slice(0, 14) + (t.length > 14 ? '…' : '') + '】';
+    info.textContent = (i + 1) + '. ' + label + partDrugText(t);
+    var del = document.createElement('button');
+    del.textContent = '✕';
+    del.addEventListener('click', function() { items.splice(i, 1); render(); });
+    row.appendChild(info);
+    row.appendChild(del);
+    return row;
+  }
+
+  function render() {
+    var box = $('list');
+    box.innerHTML = '';
+    var groups = groupsOf();
+    if (!items.length) {
+      var e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = '掃到的 QR 會列在這裡';
+      box.appendChild(e);
+    }
+    var drugs = 0, known = false, warns = [];
+    groups.forEach(function(g, gi) {
+      var lab = document.createElement('div');
+      lab.className = 'grp';
+      var s = '處方 ' + (gi + 1);
+      if (g.name) s += ' ‧ ' + g.name;
+      if (g.hint) { s += ' ‧ ' + g.hint.drugs + ' 種藥'; drugs += g.hint.drugs; known = true; }
+      lab.appendChild(document.createTextNode(s));
+      var warn = null;
+      if (g.headIdx < 0) warn = '⚠ 沒有標頭';
+      else if (g.hint && !g.hint.ok) warn = '⚠ 欄位不完整，可能漏掃';
+      if (warn) {
+        var w = document.createElement('span');
+        w.className = 'warn';
+        w.textContent = '　' + warn;
+        lab.appendChild(w);
+        warns.push('處方 ' + (gi + 1) + '：' + warn.replace('⚠ ', ''));
+      }
+      box.appendChild(lab);
+      if (g.headIdx >= 0) box.appendChild(makeRow(g.headIdx));
+      g.restIdx.forEach(function(i) { box.appendChild(makeRow(i)); });
+    });
+
+    var has = items.length > 0;
+    $('btnSend').disabled = !has;
+    $('btnCopy').disabled = !has;
+    $('btnClear').disabled = !has;
+    if (has) {
+      var msg = '已掃到 ' + items.length + ' 顆，共 ' + groups.length + ' 張處方' + (known ? '、' + drugs + ' 種藥' : '');
+      msg += warns.length ? '\n⚠ ' + warns[0] : '\n✓ 還有下一顆就繼續掃；都掃完請按「送回並關閉」';
+      setStatus(msg);
+    }
+  }
+
+  function setStatus(s) { $('status').textContent = s; }
+
+  // ---------- 嗶聲 / 震動 / 閃爍 ----------
+  var audioCtx = null;
+  function initAudio() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) {}
+  }
+  function feedback() {
+    try {
+      if (audioCtx) {
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine'; o.frequency.value = 1000; g.gain.value = 0.15;
+        o.connect(g); g.connect(audioCtx.destination);
+        o.start(); o.stop(audioCtx.currentTime + 0.12);
+      }
+    } catch (e) {}
+    try { if (navigator.vibrate) navigator.vibrate(120); } catch (e) {}
+    var f = $('flash');
+    f.classList.add('on');
+    setTimeout(function() { f.classList.remove('on'); }, 300);
+  }
+
+  // ---------- 與原本頁面（Apps Script）連線 ----------
+  var openerOrigin = null;
+  var helloTries = 0;
+
+  function updateConn() {
+    var c = $('conn');
+    if (openerOrigin) { c.textContent = '✓ 已連線到原本的頁面'; c.className = 'ok'; }
+    else if (!window.opener) { c.textContent = '未連線（請從原本頁面開啟）\n可用「複製」貼回'; c.className = 'bad'; }
+    else { c.textContent = '連線中…'; c.className = 'bad'; }
+  }
+
+  // 告訴原本頁面「我準備好了」（不含任何資料，所以用 '*'）；原本頁面回應後，才知道要把結果送到哪個網域
+  function pingOpener() {
+    if (!window.opener || openerOrigin || helloTries > 15) { updateConn(); return; }
+    helloTries++;
+    try { window.opener.postMessage({ type: 'scanner-ready' }, '*'); } catch (e) {}
+    setTimeout(pingOpener, 800);
+  }
+
+  window.addEventListener('message', function(e) {
+    if (!window.opener || e.source !== window.opener) return;
+    if (!/^https:\/\/[a-z0-9.-]+\.googleusercontent\.com$/.test(e.origin)) return;
+    if (e.data && e.data.type === 'hello') { openerOrigin = e.origin; updateConn(); }
+  });
+
+  function sendBack() {
+    if (!items.length) return;
+    if (!window.opener || window.opener.closed || !openerOrigin) {
+      alert('目前沒有連線到原本的頁面。\n請改按「複製」，再回到原本頁面，長按處方內容框貼上。');
+      return;
+    }
+    try {
+      window.opener.postMessage({ type: 'qr-results', texts: items.map(function(i) { return i.text; }) }, openerOrigin);
+    } catch (e) {
+      alert('送回失敗：' + e.message + '\n請改按「複製」。');
+      return;
+    }
+    stopScan();
+    setStatus('✓ 已送回原本的頁面。\n請切回原本的頁面確認（這個分頁可以關閉）。');
+    setTimeout(function() { try { window.close(); } catch (e) {} }, 700);
+  }
+
+  function copyAll() {
+    var text = groupsOf().map(function(g) { return g.text; }).join('');
+    var done = function() { setStatus('✓ 已複製。請回到原本頁面，長按處方內容框，按「貼上」。'); };
+    var fallback = function() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { alert('複製失敗，請改用「送回並關閉」。'); }
+      document.body.removeChild(ta);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+    else fallback();
+  }
+
+  // ---------- 解碼器（zxing-wasm，載入不了就改用 html5-qrcode） ----------
+  var zxingReady = false, zxingPromise = null;
+  function initZXing() {
+    if (zxingPromise) return zxingPromise;
+    zxingPromise = new Promise(function(resolve) {
+      if (typeof ZXingWASM === 'undefined' || typeof WebAssembly !== 'object') { resolve(false); return; }
+      try {
+        Promise.resolve(ZXingWASM.prepareZXingModule({
+          overrides: {
+            locateFile: function(path, prefix) {
+              if (/\.wasm$/.test(path)) return 'https://cdn.jsdelivr.net/npm/zxing-wasm@' + ZXING_VER + '/dist/reader/' + path;
+              return prefix + path;
+            }
+          },
+          fireImmediately: true
+        })).then(function() { zxingReady = true; resolve(true); }, function() { resolve(false); });
+      } catch (e) { resolve(false); }
+    });
+    return zxingPromise;
+  }
+  function waitZXing() {
+    if (zxingReady) return Promise.resolve(true);
+    return Promise.race([initZXing(), new Promise(function(r) { setTimeout(function() { r(false); }, 5000); })]);
+  }
+  function zxingDecode(canvas) {
+    var d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+    return ZXingWASM.readBarcodes(d, { tryHarder: true, formats: ['QRCode'], maxNumberOfSymbols: 1 }).then(function(rs) {
+      for (var i = 0; i < rs.length; i++) { if (rs[i].text && rs[i].isValid !== false) return rs[i].text; }
+      return null;
+    });
+  }
+
+  // ---------- 鏡頭 ----------
+  var token = 0, running = false, stream = null, loopTimer = null, frameCanvas = null, h5q = null;
+
+  function layoutAim() {
+    var w = $('camWrap'), aim = $('aim');
+    var a = Math.floor(Math.min(w.clientWidth, w.clientHeight) * AIM_RATIO);
+    if (a > 0) { aim.style.width = a + 'px'; aim.style.height = a + 'px'; }
+  }
+
+  function showCover(msg, btnText) {
+    $('startCover').style.display = 'flex';
+    $('coverHint').textContent = msg;
+    $('btnStart').textContent = btnText || '📹 開始掃描';
+  }
+
+  function startScan() {
+    initAudio();
+    stopScan();
+    $('startCover').style.display = 'none';
+    setStatus('啟動鏡頭中…');
+    var tk = ++token;
+    waitZXing().then(function(ok) {
+      if (tk !== token) return;
+      if (ok) startZX(tk); else startH5(tk);
+    });
+  }
+
+  function cameraFail(err) {
+    var reason = (err && (err.name || err.message)) ? (err.name || '') + ' ' + (err.message || '') : String(err);
+    showCover('無法開啟相機（' + reason.trim() + '）。\n請到瀏覽器的網站設定，把這個網站的相機改為「允許」，再按「重試」。', '🔄 重試');
+    setStatus('❌ 無法開啟相機');
+  }
+
+  function startZX(tk) {
+    var v = $('video');
+    v.style.display = 'block';
+    $('h5qBox').style.display = 'none';
+    v.muted = true;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { cameraFail(new Error('這個瀏覽器不支援相機')); return; }
+    navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
+    }).then(function(s) {
+      if (tk !== token) { s.getTracks().forEach(function(t) { t.stop(); }); return; }
+      stream = s;
+      v.srcObject = s;
+      return v.play().then(function() {
+        if (tk !== token) return;
+        running = true;
+        $('aim').style.display = 'block';
+        layoutAim();
+        setStatus(items.length ? '已掃到 ' + items.length + ' 顆，繼續掃描…' : '把 QR 放進白色方框內');
+        loopStep(tk);
+      });
+    }).catch(function(err) { if (tk === token) cameraFail(err); });
+  }
+
+  function loopStep(tk) {
+    if (tk !== token || !running) return;
+    var v = $('video'), w = $('camWrap');
+    if (v.readyState >= 2 && v.videoWidth && w.clientWidth && w.clientHeight) {
+      var vw = v.videoWidth, vh = v.videoHeight, cw = w.clientWidth, ch = w.clientHeight;
+      var scale = Math.max(cw / vw, ch / vh);                           // 畫面是「填滿並置中裁切」顯示的
+      var side = Math.min(Math.floor(Math.min(cw, ch) * AIM_RATIO / scale), vw, vh);
+      var sx = Math.max(0, Math.floor((vw - side) / 2));
+      var sy = Math.max(0, Math.floor((vh - side) / 2));
+      var out = Math.min(side, 1400);
+      if (!frameCanvas) frameCanvas = document.createElement('canvas');
+      frameCanvas.width = out;
+      frameCanvas.height = out;
+      frameCanvas.getContext('2d', { willReadFrequently: true }).drawImage(v, sx, sy, side, side, 0, 0, out, out);
+      zxingDecode(frameCanvas).then(function(text) {
+        if (tk !== token) return;
+        if (text) addText(text);
+        loopTimer = setTimeout(function() { loopStep(tk); }, 40);
+      }, function() {
+        if (tk !== token) return;
+        loopTimer = setTimeout(function() { loopStep(tk); }, 200);
+      });
+    } else {
+      loopTimer = setTimeout(function() { loopStep(tk); }, 100);
+    }
+  }
+
+  // 備用：zxing-wasm 載入失敗時改用 html5-qrcode
+  function startH5(tk) {
+    $('video').style.display = 'none';
+    var box = $('h5qBox');
+    box.style.display = 'block';
+    box.innerHTML = '';
+    if (typeof Html5Qrcode === 'undefined') { cameraFail(new Error('掃描元件載入失敗（可能網路問題）')); return; }
+    var sc = new Html5Qrcode('h5qBox', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE], verbose: false });
+    h5q = sc;
+    sc.start({ facingMode: 'environment' }, {
+      fps: 10,
+      qrbox: function(vw, vh) { var s = Math.floor(Math.min(vw, vh) * 0.85); return { width: s, height: s }; },
+      videoConstraints: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }
+    }, function(text) { addText(text); }, function() {}).then(function() {
+      if (tk !== token) { sc.stop().catch(function() {}); return; }
+      running = true;
+      setStatus(items.length ? '已掃到 ' + items.length + ' 顆，繼續掃描…' : '把 QR 放進方框內（備用掃描模式）');
+    }).catch(function(err) { if (tk === token) cameraFail(err); });
+  }
+
+  function stopScan() {
+    token++;
+    running = false;
+    clearTimeout(loopTimer);
+    if (stream) { stream.getTracks().forEach(function(t) { t.stop(); }); stream = null; }
+    var v = $('video');
+    try { v.pause(); } catch (e) {}
+    v.srcObject = null;
+    if (h5q) {
+      var s = h5q;
+      h5q = null;
+      s.stop().catch(function() {}).then(function() { try { s.clear(); } catch (e) {} });
+    }
+    $('aim').style.display = 'none';
+  }
+
+  // ---------- 啟動 ----------
+  window.addEventListener('load', function() {
+    setTimeout(initZXing, 0);                       // 先在背景載入解碼核心
+    $('btnStart').addEventListener('click', startScan);
+    $('btnSend').addEventListener('click', sendBack);
+    $('btnCopy').addEventListener('click', copyAll);
+    $('btnClear').addEventListener('click', function() { items = []; lastSeen = {}; render(); setStatus('已清除，請重新掃描'); });
+    window.addEventListener('resize', layoutAim);
+    window.addEventListener('pagehide', stopScan);
+    render();
+    setStatus('按下「開始掃描」');
+    updateConn();
+    pingOpener();
+  });
+</script>
+</body>
+</html>
