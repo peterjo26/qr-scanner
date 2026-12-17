@@ -31,12 +31,16 @@
 
   #status { padding: 8px 14px; font-size: 0.95rem; min-height: 3.2em; white-space: pre-line; background: #102b27; }
   #list { flex: 1 1 auto; overflow-y: auto; background: #fff; color: #263238; min-height: 80px; }
-  .empty { padding: 16px; color: #888; }
-  .grp { background: #e0f7fa; color: #00695c; font-weight: 700; padding: 8px 12px; border-bottom: 1px solid #b2ebf2; font-size: 0.95rem; }
+  .empty { padding: 12px 16px; color: #888; }
+  .grp { background: #e0f7fa; color: #00695c; font-weight: 700; padding: 3px 12px; line-height: 1.25; border-bottom: 1px solid #b2ebf2; font-size: 0.95rem; }
+  .grp.unused { background: #f5f5f5; color: #757575; border-bottom-color: #e0e0e0; }
   .grp .warn { color: #e65100; font-weight: 600; }
-  .row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #eee; }
-  .row .info { flex: 1; font-size: 0.95rem; word-break: break-all; }
-  .row button { border: none; background: #eee; border-radius: 6px; padding: 6px 12px; font-size: 1rem; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 2px 12px; border-bottom: 1px solid #eee; }
+  .row input[type="checkbox"] { width: 22px; height: 22px; flex: none; margin: 0; }
+  .row .info { flex: 1; font-size: 0.95rem; line-height: 1.25; word-break: break-all; cursor: pointer; }
+  .row .tag-ok { color: #2e7d32; font-weight: 600; }
+  .row .tag-warn { color: #e65100; font-weight: 600; }
+  .row button { border: none; background: #eee; border-radius: 6px; padding: 2px 14px; font-size: 1rem; line-height: 1.3; }
 
   #bar { display: flex; gap: 8px; padding: 10px 12px; padding-bottom: max(10px, env(safe-area-inset-bottom)); background: var(--bg); }
   button { font-family: inherit; cursor: pointer; }
@@ -72,7 +76,7 @@
 
 <div id="bar">
   <button id="btnSend" class="btn primary" disabled>送回並關閉</button>
-  <button id="btnCopy" class="btn" disabled>複製</button>
+  <button id="btnCopy" class="btn" style="display:none;" disabled>複製</button>
   <button id="btnClear" class="btn" disabled>清除</button>
 </div>
 
@@ -111,6 +115,7 @@
     return { drugs: Math.floor(n / 5), ok: (n % 5 === 0), n: n };
   }
   function partDrugText(t) {
+    if (!isRxLike(t)) return '共 ' + t.length + ' 字';
     if (/^\d{10};/.test(t)) {
       var h = drugCountHint(t);
       if (!h) return '共 ' + t.length + ' 字';
@@ -122,13 +127,14 @@
   }
 
   // ---------- 已掃到的 QR ----------
-  var items = [];          // [{text}]，依掃描順序
+  var items = [];          // [{text, checked}]，依掃描順序；不像處方的預設不勾選
   var lastSeen = {};       // 內容 -> 最近一次讀到的時間
 
-  // 依掃描順序分成一張一張處方（與主頁面相同：每個 10 碼標頭開新的一張）
+  // 只把「已勾選」的 QR，依掃描順序分成一張一張處方（與主頁面相同：每個 10 碼標頭開新的一張）
   function groupsOf() {
     var groups = [], orphans = [];
     items.forEach(function(it, i) {
+      if (!it.checked) return;
       if (/^\d{10};/.test(it.text)) {
         groups.push({ headIdx: i, restIdx: orphans });
         orphans = [];
@@ -155,32 +161,53 @@
     var recent = lastSeen[t] && (now - lastSeen[t] < 4000);   // 鏡頭會連續讀到同一顆
     lastSeen[t] = now;
     if (recent) return;
-    if (!isRxLike(t)) { setStatus('略過一顆不像處方的 QR'); return; }
 
-    if (/^\d{10};/.test(t)) {
-      for (var i = 0; i < items.length; i++) { if (items[i].text === t) return; }     // 標頭含姓名日期，不會重複
+    var rx = isRxLike(t);
+    if (/^\d{10};/.test(t) || !rx) {
+      // 標頭（含姓名日期，不會重複）與不像處方的：只要清單裡已有就忽略
+      for (var i = 0; i < items.length; i++) { if (items[i].text === t) return; }
     } else {
       // 沒有標頭的後半顆：只和「目前這一張處方」比對（不同處方的後半顆可能剛好相同）
-      var lastHead = -1;
-      items.forEach(function(it, k) { if (/^\d{10};/.test(it.text)) lastHead = k; });
-      for (var j = lastHead + 1; j < items.length; j++) { if (items[j].text === t) return; }
+      var groups = groupsOf();
+      if (groups.length) {
+        var cur = groups[groups.length - 1];
+        if (cur.restIdx.some(function(k) { return items[k].text === t; })) return;
+      } else {
+        for (var j = 0; j < items.length; j++) { if (items[j].checked && items[j].text === t) return; }
+      }
     }
-    items.push({ text: t });
+    items.push({ text: t, checked: rx });      // 不像處方的預設不勾選，因為有可能是處方漏掉的字串，由你決定
     feedback();
     render();
   }
 
   function makeRow(i) {
+    var it = items[i];
     var row = document.createElement('div');
     row.className = 'row';
+
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = it.checked;
+    cb.addEventListener('change', function() { it.checked = cb.checked; render(); });
+
     var info = document.createElement('div');
     info.className = 'info';
-    var t = items[i].text;
-    var label = /^\d{10};/.test(t) ? '【有標頭】' : '【' + t.slice(0, 14) + (t.length > 14 ? '…' : '') + '】';
-    info.textContent = (i + 1) + '. ' + label + partDrugText(t);
+    var rx = isRxLike(it.text);
+    var tag = document.createElement('span');
+    tag.className = rx ? 'tag-ok' : 'tag-warn';
+    tag.textContent = rx ? '✓處方格式 ' : '⚠不像處方 ';
+    var label = /^\d{10};/.test(it.text) ? '【有標頭】' : '【' + it.text.slice(0, 14) + (it.text.length > 14 ? '…' : '') + '】';
+    info.appendChild(document.createTextNode((i + 1) + '. '));
+    info.appendChild(tag);
+    info.appendChild(document.createTextNode(label + partDrugText(it.text)));
+    info.addEventListener('click', function() { cb.click(); });
+
     var del = document.createElement('button');
     del.textContent = '✕';
     del.addEventListener('click', function() { items.splice(i, 1); render(); });
+
+    row.appendChild(cb);
     row.appendChild(info);
     row.appendChild(del);
     return row;
@@ -189,13 +216,14 @@
   function render() {
     var box = $('list');
     box.innerHTML = '';
-    var groups = groupsOf();
     if (!items.length) {
       var e = document.createElement('div');
       e.className = 'empty';
-      e.textContent = '掃到的 QR 會列在這裡';
+      e.textContent = '掃到的 QR 會列在這裡，請勾選正確者';
       box.appendChild(e);
     }
+
+    var groups = groupsOf();
     var drugs = 0, known = false, warns = [];
     groups.forEach(function(g, gi) {
       var lab = document.createElement('div');
@@ -219,13 +247,26 @@
       g.restIdx.forEach(function(i) { box.appendChild(makeRow(i)); });
     });
 
+    var unused = [];
+    items.forEach(function(it, i) { if (!it.checked) unused.push(i); });
+    if (unused.length) {
+      var ul = document.createElement('div');
+      ul.className = 'grp unused';
+      ul.textContent = '未使用（未勾選）';
+      box.appendChild(ul);
+      unused.forEach(function(i) { box.appendChild(makeRow(i)); });
+    }
+
     var has = items.length > 0;
+    var sel = items.filter(function(it) { return it.checked; }).length;
     $('btnSend').disabled = !has;
-    $('btnCopy').disabled = !has;
     $('btnClear').disabled = !has;
+    $('btnCopy').disabled = !sel;
     if (has) {
-      var msg = '已掃到 ' + items.length + ' 顆，共 ' + groups.length + ' 張處方' + (known ? '、' + drugs + ' 種藥' : '');
-      msg += warns.length ? '\n⚠ ' + warns[0] : '\n✓ 還有下一顆就繼續掃；都掃完請按「送回並關閉」';
+      var msg = '已掃到 ' + items.length + ' 顆，勾選 ' + sel + ' 顆';
+      if (groups.length) msg += '，共 ' + groups.length + ' 張處方' + (known ? '、' + drugs + ' 種藥' : '');
+      if (!sel) msg += '\n請勾選要使用的 QR';
+      else msg += warns.length ? '\n⚠ ' + warns[0] : '\n✓ 還有下一顆就繼續掃；都掃完請按「送回並關閉」';
       setStatus(msg);
     }
   }
@@ -259,11 +300,21 @@
   var openerOrigin = null;
   var helloTries = 0;
 
+  function connState() {
+    if (openerOrigin) return 'ok';
+    if (!window.opener || helloTries > 15) return 'none';
+    return 'connecting';
+  }
+
+  var forceCopy = false;      // 送回失敗時，強制顯示「複製」
+
   function updateConn() {
-    var c = $('conn');
-    if (openerOrigin) { c.textContent = '✓ 已連線到原本的頁面'; c.className = 'ok'; }
-    else if (!window.opener) { c.textContent = '未連線（請從原本頁面開啟）\n可用「複製」貼回'; c.className = 'bad'; }
+    var c = $('conn'), st = connState();
+    if (st === 'ok') { c.textContent = '✓ 已連線到原本的頁面'; c.className = 'ok'; }
+    else if (st === 'none') { c.textContent = '未連線（請從原本頁面開啟）\n可用「複製」貼回'; c.className = 'bad'; }
     else { c.textContent = '連線中…'; c.className = 'bad'; }
+    // 平常（已連線）不需要「複製」，只有沒連上、或送回失敗時才顯示當作備用
+    $('btnCopy').style.display = (st === 'none' || forceCopy) ? '' : 'none';
   }
 
   // 告訴原本頁面「我準備好了」（不含任何資料，所以用 '*'）；原本頁面回應後，才知道要把結果送到哪個網域
@@ -283,12 +334,20 @@
   function sendBack() {
     if (!items.length) return;
     if (!window.opener || window.opener.closed || !openerOrigin) {
+      forceCopy = true;
+      updateConn();
       alert('目前沒有連線到原本的頁面。\n請改按「複製」，再回到原本頁面，長按處方內容框貼上。');
       return;
     }
     try {
-      window.opener.postMessage({ type: 'qr-results', texts: items.map(function(i) { return i.text; }) }, openerOrigin);
+      // 全部送回（包含沒勾選的），並附上勾選狀態；回到原本頁面後仍然可以再勾選
+      window.opener.postMessage({
+        type: 'qr-results',
+        items: items.map(function(i) { return { text: i.text, checked: i.checked }; })
+      }, openerOrigin);
     } catch (e) {
+      forceCopy = true;
+      updateConn();
       alert('送回失敗：' + e.message + '\n請改按「複製」。');
       return;
     }
@@ -297,8 +356,10 @@
     setTimeout(function() { try { window.close(); } catch (e) {} }, 700);
   }
 
+  // 備用：複製「已勾選」的內容（依處方分組、各張依掃描順序直接相接）
   function copyAll() {
     var text = groupsOf().map(function(g) { return g.text; }).join('');
+    if (!text) return;
     var done = function() { setStatus('✓ 已複製。請回到原本頁面，長按處方內容框，按「貼上」。'); };
     var fallback = function() {
       var ta = document.createElement('textarea');
